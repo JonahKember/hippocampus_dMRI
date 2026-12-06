@@ -1,85 +1,80 @@
-import os
+import subprocess
 import numpy as np
 import nibabel as nib
-from hippocampus_dMRI_T1_space import io_utils, volume_utils, surface_utils
+from . import io_utils, volume_utils, surface_utils
 
 from scipy.spatial import cKDTree
+from dipy.core.gradients import gradient_table
 from dipy.data import get_sphere
 from dipy.reconst import dki, dki_micro
 
 
 def fit_diffusion_tensors(config):
 
-    for hemi in ['L','R']:
-
-        paths = io_utils.get_paths(config, hemi)
-
-        # Fit diffusion-tensor and diffusion-kurtosis-tensor on cropped/upsampled DWI image.
-        dwi   = paths['dwi_upsampled']
-        bvals = paths['bvals']
-        bvecs = paths['bvecs']
-
-        dt    = paths['DT_tensor']
-        dkt   = paths['DKT_tensor']
-
-        os.system(f'dwi2tensor {dwi} {dt} -dkt {dkt} -fslgrad {bvecs} {bvals} -force')
-
-        # Calculate diffusion-tensor metrics.
-        os.system(f"tensor2metric \
-            -fa    {paths['DT_fa']} \
-            -adc   {paths['DT_adc']} \
-            -ad    {paths['DT_ad']} \
-            -rd    {paths['DT_rd']} \
-            -value {paths['DT_eigenvals']} \
-            -vector {paths['DT_eigenvecs']} -num 1,2,3 -modulate none \
-            {paths['DT_tensor']} \
-            -force"
-        )
-
-        # Merge all DKT params expected by DIPY.
-        dt_vals    = nib.load(paths['DT_eigenvals']).get_fdata()
-        dt_vecs    = nib.load(paths['DT_eigenvecs']).get_fdata()
-        dkt_params = nib.load(paths['DKT_tensor']).get_fdata()
-        params     = np.concatenate([dt_vals, dt_vecs, dkt_params], axis=-1)
-
-        # Write DKT parameters to 4D NIFTI.
-        dwi_nii = nib.load(dwi)
-        params_nii = nib.Nifti1Image(
-            params,
-            affine=dwi_nii.affine,
-            header=dwi_nii.header
-        )
-        nib.save(params_nii, paths['DKT_params'])
+    for hemi in ['L', 'R']:
+        fit_tensors(io_utils.get_paths(config, hemi))
 
 
-        # Calculate DKT metrics.
-        metric_dict = {
-            'MK': dki.mean_kurtosis,
-            'AK': dki.axial_kurtosis,
-            'RK': dki.radial_kurtosis,
-            'KFA': dki.kurtosis_fractional_anisotropy
-        }
+def fit_tensors(paths):
+    """Jointly estimate the diffusion and kurtosis tensors using DIPY WLS."""
+    ref = nib.load(paths['dwi_upsampled'])
+    roi = nib.load(paths['mask_refined'])
+    if roi.shape != ref.shape[:3] or not np.allclose(roi.affine, ref.affine, rtol=0, atol=1e-4):
+        raise ValueError("DWI and mask must be on the same spatial grid.")
+    weights = np.loadtxt(paths['bvals'])
+    directions = np.loadtxt(paths['bvecs']).T.copy()
+    # FSL b-vectors are relative to the image axes, with x reversed for a
+    # positive determinant. Fit in scanner RAS+ to share the surface's frame.
+    axes = volume_utils.fsl_to_scanner_axes(ref.affine)
+    gtab = gradient_table(weights, bvecs=directions @ axes.T)
+    if not gtab.b0s_mask.any() or np.linalg.matrix_rank(dki.design_matrix(gtab)) < 22:
+        raise ValueError("DKI requires b=0 and a full-rank multishell gradient scheme.")
+    fit = dki.DiffusionKurtosisModel(gtab, fit_method="WLS").fit(
+        ref.get_fdata(dtype=np.float32), mask=roi.get_fdata() > 0)
 
-        for metric_name, metric_function in metric_dict.items():
+    def save(key, values):
+        nib.save(nib.Nifti1Image(values.astype('float32'), ref.affine), paths[key])
 
-            # Flatten voxels, calculate directional kurtosis, reshape.
-            X, Y, Z, P = params.shape
+    # Keep existing intermediate file conventions for downstream callers.
+    tensor = fit.quadratic_form
+    save('DT_tensor', tensor[..., [0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]])
+    save('DT_eigenvals', fit.evals)
+    save('DT_eigenvecs', fit.evecs.swapaxes(-2, -1).reshape(*roi.shape, 9))
+    kurtosis = fit.kt.copy()
+    kurtosis[..., [6, 7]] = kurtosis[..., [7, 6]]
+    save('DKT_tensor', kurtosis)
+    save('DKT_params', fit.model_params)
+    for key, values in [('DT_fa', fit.fa), ('DT_adc', fit.md), ('DT_ad', fit.ad),
+                        ('DT_rd', fit.rd), ('DKT_MK', fit.mk()), ('DKT_AK', fit.ak()),
+                        ('DKT_RK', fit.rk()), ('DKT_KFA', fit.kfa)]:
+        save(key, values)
 
-            params_flat   = params.reshape(-1, P)
-            kurtosis_flat = metric_function(params_flat)
-            kurtosis_metric  = kurtosis_flat.reshape(X, Y, Z)
 
-            # Write  kurtosis NIFTI.
-            kurtosis_path = paths[f'DKT_{metric_name}']
-            kurtosis_nii = nib.Nifti1Image(
-                kurtosis_metric,
-                affine=params_nii.affine,
-                header=params_nii.header
-            )
-            nib.save(kurtosis_nii, kurtosis_path)
+def fit_mrtrix_tensors(paths):
+    """Fit both tensors with MRtrix, then convert the fitted arrays for DIPY."""
+    subprocess.run(['dwi2tensor', paths['dwi_upsampled'], paths['DT_tensor'],
+                    '-dkt', paths['DKT_tensor'], '-fslgrad', paths['bvecs'],
+                    paths['bvals'], '-force'], check=True)
+    subprocess.run(['tensor2metric', paths['DT_tensor'],
+                    '-fa', paths['DT_fa'], '-adc', paths['DT_adc'],
+                    '-ad', paths['DT_ad'], '-rd', paths['DT_rd'],
+                    '-value', paths['DT_eigenvals'], '-vector', paths['DT_eigenvecs'],
+                    '-num', '1,2,3', '-modulate', 'none', '-force'], check=True)
 
-    return
-
+    ref = nib.load(paths['DT_eigenvals'])
+    values = ref.get_fdata()
+    vectors = nib.load(paths['DT_eigenvecs']).get_fdata()
+    kurtosis = nib.load(paths['DKT_tensor']).get_fdata()
+    # MRtrix stores successive eigenvectors. DIPY flattens a matrix whose
+    # columns are eigenvectors. The two formats also exchange W1333 and W2223.
+    columns = vectors.reshape(*values.shape[:-1], 3, 3).swapaxes(-2, -1)
+    kurtosis[..., [6, 7]] = kurtosis[..., [7, 6]]
+    params = np.concatenate((values, columns.reshape(vectors.shape), kurtosis), axis=-1)
+    nib.save(nib.Nifti1Image(params.astype('float32'), ref.affine), paths['DKT_params'])
+    for key, metric in [('MK', dki.mean_kurtosis), ('AK', dki.axial_kurtosis),
+                        ('RK', dki.radial_kurtosis), ('KFA', dki.kurtosis_fractional_anisotropy)]:
+        result = metric(params.reshape(-1, 27)).reshape(ref.shape[:3])
+        nib.save(nib.Nifti1Image(result.astype('float32'), ref.affine), paths['DKT_' + key])
 
 
 def fit_neurite_volume_fraction(config):
@@ -115,68 +110,28 @@ def fit_neurite_volume_fraction(config):
 
 def get_voxel_directional_diffusion(config):
 
-    for hemi in ['L','R']:
+    for hemi in ['L', 'R']:
+        project_diffusion(io_utils.get_paths(config, hemi))
 
-        paths = io_utils.get_paths(config, hemi)
 
-        mask_path            = paths['mask_refined']
-        surf_path            = paths['inner_refined']
-        eigenvals_path       = paths['DT_eigenvals']
-        eigenvecs_path       = paths['DT_eigenvecs']
-
-        diff_normal_path     = paths['diffusion_normal']
-        diff_tangential_path = paths['diffusion_tangential']
-
-        # Load eigenvalues/vectors of the diffusion tensor.
-        eigenvals = nib.load(eigenvals_path).get_fdata()
-        eigenvecs = nib.load(eigenvecs_path).get_fdata()
-
-        # Initialize tree with vertex coordinates.
-        vertex_faces   = surface_utils.get_vertex_faces(surf_path)
-        vertex_coords  = surface_utils.get_vertex_coords(surf_path)
-        vertex_normals = surface_utils.get_vertex_normals(vertex_faces, vertex_coords)
-        vertex_tree = cKDTree(vertex_coords)
-
-        # Get mask coordinates.
-        mask_nii = nib.load(mask_path)
-        mask_data, _, voxel_indices, voxel_coords = volume_utils.get_mask_info(mask_path)
-
-        # Calculate voxel-wise diffusion normal and tangential to the hippocampal surface.
-        diffusion_normal     = np.zeros_like(mask_data)
-        diffusion_tangential = np.zeros_like(mask_data)
-        for idx, vox_idx in enumerate(voxel_indices):
-
-            # Get surface-normal of nearest vertex to voxel.
-            _, nearby_vertex = vertex_tree.query(voxel_coords[idx])
-            voxel_normal     = vertex_normals[nearby_vertex]
-
-            # Get diffusion parallel and perpendicular to vertex normal.
-            x, y, z = vox_idx
-            eigval = eigenvals[x, y, z]
-            eigvec = eigenvecs[x, y, z].reshape(3,3).T
-
-            D_par  = np.sum(eigval * (eigvec.T @ voxel_normal)**2)
-            D_perp = (np.sum(eigval) - D_par) / 2
-
-            diffusion_normal[x, y, z]     = D_par
-            diffusion_tangential[x, y, z] = D_perp
-
-        # Write surface-normal diffusion to NIFTI.
-        diffusion_normal_nii = nib.Nifti2Image(
-            diffusion_normal,
-            affine=mask_nii.affine,
-            header=mask_nii.header
-        )
-        nib.save(diffusion_normal_nii, diff_normal_path)
-
-        # Write surface-tangential diffusion to NIFTI.
-        diffusion_tangential_nii = nib.Nifti2Image(
-            diffusion_tangential,
-            affine=mask_nii.affine,
-            header=mask_nii.header
-        )
-        nib.save(diffusion_tangential_nii, diff_tangential_path)
-
+def project_diffusion(paths):
+    """Project diffusion onto the nearest inner-surface normal and tangent plane."""
+    surface = nib.load(paths['inner_refined'])
+    coords = surface_utils.get_vertex_coords(surface)
+    normals = surface_utils.get_vertex_normals(surface_utils.get_vertex_faces(surface), coords)
+    ref = nib.load(paths['mask_refined'])
+    mask = ref.get_fdata() > 0
+    xyz = nib.affines.apply_affine(ref.affine, np.argwhere(mask))
+    _, nearest = cKDTree(coords).query(xyz)
+    values = nib.load(paths['DT_eigenvals']).get_fdata()[mask]
+    rows = nib.load(paths['DT_eigenvecs']).get_fdata()[mask].reshape(-1, 3, 3)
+    projections = np.einsum('vij,vj->vi', rows, normals[nearest])
+    normal = (values * projections**2).sum(axis=1)
+    tangential = (values.sum(axis=1) - normal) / 2
+    for name, data in [('normal', normal), ('tangential', tangential)]:
+        out = np.zeros(ref.shape, dtype='float32')
+        out[mask] = data
+        nib.save(nib.Nifti1Image(out, ref.affine), paths['diffusion_' + name])
 
 
 def fit_sphere_kurtosis(config, sphere_name='symmetric362'):
@@ -241,14 +196,14 @@ def fit_sphere_diffusion(config, sphere_name='symmetric362'):
         eigenvecs = nib.load(eigenvecs_path).get_fdata()
 
         # Get diffusion tensor eigenvectors/eigenvalues.
-        n_vox = eigenvals.shape[0]
-        vox_diffusion = np.zeros([n_vox, n_vox, n_vox, n_dirs])
+        nx, ny, nz = eigenvals.shape[:3]
+        vox_diffusion = np.zeros((nx, ny, nz, n_dirs))
 
-        for x in range(n_vox):
-            for y in range(n_vox):
-                for z in range(n_vox):
+        for x in range(nx):
+            for y in range(ny):
+                for z in range(nz):
 
-                    vox_eigenvecs = eigenvecs[x,y,z,:].reshape(3,3)
+                    vox_eigenvecs = eigenvecs[x,y,z,:].reshape(3,3).T
                     vox_eigenvals = eigenvals[x,y,z,:]
 
                     # DIPY order: Dxx, Dxy, Dyy, Dxz, Dyz, Dzz

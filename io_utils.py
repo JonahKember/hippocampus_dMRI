@@ -1,3 +1,4 @@
+import shutil
 import os
 import json
 
@@ -22,6 +23,8 @@ def get_paths(config, hemi):
         'subject':            subject,
         'bvals':              config['bvals'],
         'bvecs':              config['bvecs'],
+        'input_bvecs':        config['bvecs'],
+        'upsampled_bvecs':    f'{output}/dwi/sub-{subject}_hemi-{hemi}_upsampled_dwi.bvec',
         'dwi':                config['dwi'],
 
         'T1_input':           config[f'hipp_crop_T1_{hemi}'],
@@ -69,6 +72,9 @@ def get_paths(config, hemi):
         'DT_eigenvals':           f'{output}/params/sub-{subject}_hemi-{hemi}_DT_eigenvals.nii.gz',
         'DT_eigenvecs':           f'{output}/params/sub-{subject}_hemi-{hemi}_DT_eigenvecs.nii.gz',
 
+        'neurite_volume_fraction': f'{output}/params/sub-{subject}_hemi-{hemi}_awf.nii.gz',
+        'axon_mask': f'{output}/params/sub-{subject}_hemi-{hemi}_putative_axon_mask.nii.gz',
+        'dendrite_mask': f'{output}/params/sub-{subject}_hemi-{hemi}_putative_dendrite_mask.nii.gz',
         'DKT_params':             f'{output}/params/sub-{subject}_hemi-{hemi}_DKT_params.nii.gz',
         'DKT_MK':                 f'{output}/params/sub-{subject}_hemi-{hemi}_DKT_MK.nii.gz',
         'DKT_AK':                 f'{output}/params/sub-{subject}_hemi-{hemi}_DKT_AK.nii.gz',
@@ -89,6 +95,8 @@ def get_paths(config, hemi):
 
     for input in ['T1','subfields','midthickness','inner','outer']:
         if not os.path.exists(paths[input]):
-            os.system(f'cp {paths[f"{input}_input"]} {paths[input]}')
+            shutil.copyfile(paths[f'{input}_input'], paths[input])
 
+    if os.path.isfile(paths['upsampled_bvecs']):
+        paths['bvecs'] = paths['upsampled_bvecs']
     return paths

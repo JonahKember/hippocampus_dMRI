@@ -1,7 +1,7 @@
-import os
+import subprocess
 import numpy as np
 import nibabel as nib
-from hippocampus_dMRI_T1_space import io_utils
+from . import io_utils, volume_utils
 
 from nilearn import image
 from scipy.spatial import cKDTree
@@ -21,7 +21,14 @@ def upsample_DWI(config):
         output   = paths['dwi_upsampled']
         template = paths['T1']
 
-        os.system(f'mrgrid {input} regrid -voxel 0.5 -template {template} {output} -force')
+        subprocess.run(['mrgrid', input, 'regrid', '-voxel', '0.5', '-template', template, output, '-force'], check=True)
+        # Regridding can change the image axes without rotating the anatomy.
+        # Carry the scanner-space gradients into the new FSL image basis.
+        old_axes = volume_utils.fsl_to_scanner_axes(nib.load(input).affine)
+        new_axes = volume_utils.fsl_to_scanner_axes(nib.load(output).affine)
+        vectors = new_axes.T @ old_axes @ np.loadtxt(paths['input_bvecs'])
+        np.savetxt(paths['upsampled_bvecs'], vectors)
+
 
     return
 
@@ -36,7 +43,7 @@ def create_mask(config):
         dwi       = paths['dwi_upsampled']
         mask      = paths['mask']
 
-        os.system(f'mrgrid {subfields} regrid -template {dwi} -interp nearest {mask} -force')
+        subprocess.run(['mrgrid', subfields, 'regrid', '-template', dwi, '-interp', 'nearest', mask, '-force'], check=True)
 
         mask_nii  = nib.load(mask)
         mask_data = mask_nii.get_fdata()
@@ -138,7 +145,7 @@ def create_tissue_segmentation(config):
 
         # Segment T1 (gray/white/CSF).
         tissue_classifier = TissueClassifierHMRF()
-        _, final_seg, partial_vol = tissue_classifier.classify(img_data, nclasses=2, beta=.1)
+        _, final_seg, partial_vol = tissue_classifier.classify(img_data, nclasses=3, beta=.1)
 
         # Resample to 0.5mm resolution, write tissue segmentation to NIFTI.
         tissue_nii = nib.Nifti1Image(
@@ -147,7 +154,7 @@ def create_tissue_segmentation(config):
             header=img_nii.header
         )
 
-        nii_resampled  = image.resample_to_img(tissue_nii, ref_path)
+        nii_resampled  = image.resample_to_img(tissue_nii, ref_path, interpolation="nearest")
         data_resampled = np.int32(nii_resampled.get_fdata())
 
         nii = nib.Nifti1Image(
