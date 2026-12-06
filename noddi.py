@@ -1,14 +1,14 @@
-from hippocampus_dMRI_T1_space import io_utils
+from . import io_utils
 import numpy as np
 import nibabel as nib
 
-from dmipy.core.acquisition_scheme import acquisition_scheme_from_bvalues
-from dmipy.signal_models import cylinder_models, gaussian_models
-from dmipy.distributions.distribute_models import SD1WatsonDistributed
-from dmipy.core.modeling_framework import MultiCompartmentModel
-
-
 def fit_noddi(config, lambda_par=1.1e-9, lambda_iso=3.0e-9):
+
+    """Legacy dmipy fit, retained for existing callers."""
+    from dmipy.core.acquisition_scheme import acquisition_scheme_from_bvalues
+    from dmipy.signal_models import cylinder_models, gaussian_models
+    from dmipy.distributions.distribute_models import SD1WatsonDistributed
+    from dmipy.core.modeling_framework import MultiCompartmentModel
 
     for hemi in ['L','R']:
 
@@ -63,3 +63,17 @@ def fit_noddi(config, lambda_par=1.1e-9, lambda_iso=3.0e-9):
         nib.save(nib.Nifti1Image(NDI, dwi_nii.affine), ndi_output)
         nib.save(nib.Nifti1Image(ODI, dwi_nii.affine), odi_output)
         nib.save(nib.Nifti1Image(mu, dwi_nii.affine),  mu_output)
+
+
+def fit_amico(paths):
+    """Return the standard, unmodulated AMICO NDI and ODI maps via kwneuro."""
+    from kwneuro.dwi import Dwi
+    from kwneuro.io import FslBvalResource, FslBvecResource, NiftiVolumeResource
+    from kwneuro.noddi import Noddi
+
+    data = Dwi(volume=NiftiVolumeResource(paths['dwi_upsampled']),
+               bval=FslBvalResource(paths['bvals']), bvec=FslBvecResource(paths['bvecs']))
+    result = Noddi.estimate_noddi(dwi=data, mask=NiftiVolumeResource(paths['mask_refined']),
+                                  dpar=1.10e-3)
+    NiftiVolumeResource.save(result.ndi, paths['noddi_NDI'])
+    NiftiVolumeResource.save(result.odi, paths['noddi_ODI'])

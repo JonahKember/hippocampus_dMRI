@@ -3,9 +3,8 @@ import subprocess
 import numpy as np
 import nibabel as nib
 
-from hippocampus_dMRI_T1_space import io_utils
+from . import io_utils
 from pathlib import Path
-from nilearn.image import resample_img
 from dipy.denoise.nlmeans import nlmeans
 from dipy.denoise.adaptive_soft_matching import adaptive_soft_matching
 from dipy.denoise.noise_estimate import estimate_sigma
@@ -44,14 +43,16 @@ def refine_mask(config):
     return
 
 
-def _create_rigid_transform(subject, hemi, anat_path, param_path, ants_dir='/opt/minc/1.9.18/bin'):
+def _create_rigid_transform(subject, hemi, anat_path, param_path, ants_dir=None):
 
     anat_path = Path(anat_path)
 
     # Add ANTS to environment. 
     env = os.environ.copy()
-    env['ANTSPATH'] = ants_dir
-    env['PATH'] = f"{ants_dir}:{env.get('PATH','')}"
+    ants_dir = ants_dir or env.get('ANTSPATH')
+    if ants_dir:
+        env['ANTSPATH'] = ants_dir
+        env['PATH'] = os.pathsep.join((ants_dir, env.get('PATH', '')))
 
     cmd_reg = [
         'antsRegistrationSyNQuick.sh',
@@ -67,12 +68,14 @@ def _create_rigid_transform(subject, hemi, anat_path, param_path, ants_dir='/opt
     return
 
 
-def _apply_rigid_transform(subject, hemi, input, output, reference, type, ants_dir='/opt/minc/1.9.18/bin'):
+def _apply_rigid_transform(subject, hemi, input, output, reference, type, ants_dir=None):
 
     # ANTs environment
     env = os.environ.copy()
-    env['ANTSPATH'] = ants_dir
-    env['PATH'] = f"{ants_dir}:{env.get('PATH','')}"
+    ants_dir = ants_dir or env.get('ANTSPATH')
+    if ants_dir:
+        env['ANTSPATH'] = ants_dir
+        env['PATH'] = os.pathsep.join((ants_dir, env.get('PATH', '')))
 
     # Get transform files.
     input_path = Path(input)
@@ -88,13 +91,24 @@ def _apply_rigid_transform(subject, hemi, input, output, reference, type, ants_d
     ]
 
     if type == 'vol':
+        if 'mask' in input_path.name:
+            cmd.extend(['-n', 'NearestNeighbor'])
         subprocess.run(cmd, check=True, env=env)
 
     if type == 'surf':
-        affine = affine.replace('/surf/','/anat/')
-        affine_txt = affine.replace('/anat/','/surf/').replace('transform_0GenericAffine.mat','surface_transform.txt')
-        os.system(f'ConvertTransformFile 3 {affine} {affine_txt} --homogeneousMatrix')
-        os.system(f'wb_command -surface-apply-affine {input} {affine_txt} {output}')
+        affine = input_path.parent.parent / 'anat' / Path(affine).name
+        affine_txt = input_path.parent / f'sub-{subject}_hemi-{hemi}_surface_transform.txt'
+        subprocess.run(['ConvertTransformFile', '3', str(affine), str(affine_txt),
+                        '--homogeneousMatrix'], check=True, env=env)
+        # The ANTs fixed image is anatomical. The point transform maps fixed
+        # points into moving (DWI) space. ITK stores LPS; these GIFTI vertices
+        # are scanner RAS+, so change basis before transforming them.
+        flip = np.diag([-1, -1, 1, 1])
+        ras_transform = flip @ np.loadtxt(affine_txt) @ flip
+        surface = nib.load(input)
+        points, = surface.get_arrays_from_intent('NIFTI_INTENT_POINTSET')
+        points.data = nib.affines.apply_affine(ras_transform, points.data).astype(points.data.dtype)
+        nib.save(surface, output)
 
     return
 

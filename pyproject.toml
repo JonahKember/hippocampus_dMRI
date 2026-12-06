@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hippocampus-dmri"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "nibabel", "dipy>=1.7,<2", "scikit-learn", "nilearn"]
+
+[project.optional-dependencies]
+noddi = ["kwneuro[noddi]==1.0.0"]
+
+[project.scripts]
+hippocampus-regions = "hippocampus_dMRI.workflow:main"
+
+[tool.setuptools]
+packages = ["hippocampus_dMRI"]
+package-dir = {hippocampus_dMRI = "."}
