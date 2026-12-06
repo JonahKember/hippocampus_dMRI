@@ -4,7 +4,7 @@ Generate two putative neurite-enriched regions within one hippocampus from a pre
 
 ## Installation and input
 
-Install MRtrix3 and make `dwi2tensor` and `tensor2metric` available on PATH. From this checkout, install the Python package in a virtual environment with `python -m pip install .`. Use `python -m pip install '.[noddi]'` for the optional AMICO fit. Python 3.12 is suitable for both.
+From this checkout, install the Python package in a virtual environment with `python -m pip install .`. Use `python -m pip install '.[noddi]'` for the optional AMICO fit. Python 3.12 is suitable for both.
 
 Provide a motion- and distortion-corrected DWI, matching FSL b-values and rotated b-vectors, a binary single-hemisphere hippocampal NIfTI mask on the DWI grid, and a GIFTI inner surface whose vertices are in the same scanner RAS+ millimetres. The DWI needs b=0 and at least two nonzero shells with enough independent directions for kurtosis fitting. A cropped hippocampal DWI keeps memory use manageable. Prepare the segmentation, registration, and analysis grid upstream and inspect the surface/mask alignment. The manuscript used 1.5 mm acquired voxels and a 0.5 mm processing grid.
 
@@ -18,7 +18,7 @@ Choose a new results directory for each hemisphere. Results appear together afte
 
 ## Calculations and outputs
 
-* **Mean kurtosis.** MRtrix fits the tensors. The code transposes its eigenvector layout and exchanges W1333 and W2223 when packing the DIPY parameter array. Immutable inputs can be reused. Regenerate `DKT_params`, kurtosis maps, gradients and masks if reusing outputs from an older public checkout.
+* **Tensor fitting.** DIPY jointly estimates the diffusion and kurtosis tensors by weighted least squares in each hippocampal mask. FSL b-vectors are converted to scanner RAS+ before fitting so that the tensor and surface normals share a coordinate system. Mean kurtosis is computed directly from the DIPY fit. `DKT_params` uses DIPY's parameter layout. For readers using the separate raw tensor files, `DT_tensor`, `DKT_tensor` and the eigenvector image retain their existing MRtrix-compatible layout.
 * **Directional diffusion.** For each masked voxel the closest inner-surface vertex supplies a unit normal n. The code computes normal diffusivity as nᵀDn, tangential diffusivity as (trace(D) − nᵀDn)/2, and the natural log of their ratio (tangential over normal).
 * **Gradient.** The two features are mean kurtosis and the log-ratio. Valid voxels have finite kurtosis and finite, positive directional diffusivities. The features are standardized within a hemisphere. A one-component spectral embedding uses 30 nearest neighbors and seed 0. The gradient is oriented toward increasing mean kurtosis and rescaled to [0, 1]. Excluded voxels inside the mask are NaN.
 * **Regions.** A two-component Gaussian mixture is fit to the gradient alone (10 initializations, seed 0). The component with higher mean kurtosis is labeled putatively axon-enriched, the other putatively dendrite-enriched. `axon_mask.nii.gz` and `dendrite_mask.nii.gz` are mutually exclusive binary masks. `regions.json` gives each component's voxel count, mean kurtosis, and the number of excluded mask voxels. The anatomical labels express an interpretation of the diffusion contrast.
@@ -27,9 +27,9 @@ Choose a new results directory for each hemisphere. Results appear together afte
 
 ## Verification
 
-From an installed checkout, run `python -m unittest discover -s tests -v`. The integration test generates a rotated diffusion tensor and a known range of mean kurtoses, runs the workflow with MRtrix, and checks the recovered diffusion values and the partition of the valid mask.
+From an installed checkout, run `python -m unittest discover -s tests -v`. The integration test generates a rotated diffusion tensor and a known range of mean kurtoses, runs the DIPY workflow on right-handed and oblique left-handed grids, and checks the recovered diffusion values and the partition of the valid mask.
 
-This release implements the public region-extraction workflow. The original participant-level scripts, transforms, maps, reference masks, and group statistics are separate. Compare the implementations using the same participant, hemisphere, registered mask, and inner surface. Compare MK and the diffusion log-ratio first, followed by the gradient, regional masks, and standard versus tissue-fraction-modulated NODDI outputs. The sign convention, mixture initialization, and NODDI output choice above document this release's defaults.
+The public command implements the region-extraction method described in the manuscript. The paper also reports cohort analyses of anatomical depth discrimination, spatial nulls, neighboring tissue, and age groups. Those analyses are outside the scope of this command. The estimator, gradient sign, component naming, and NODDI map choice above specify the defaults used by this implementation.
 
 ### Preparing inputs with the original Python helpers
 
@@ -50,4 +50,4 @@ for hemi in ("L", "R"):
         paths["mask_refined"], paths["inner_refined"], f"results/hemi-{hemi}", noddi=True)
 ```
 
-The synthetic regression test starts with aligned inputs. Verify this preparation route against saved registrations and visual QC from the original analysis before applying it to the study cohort.
+The synthetic regression test starts with aligned inputs. Inspect the alignment of the hippocampal mask and surface against the diffusion reference before extracting regions.

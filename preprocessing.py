@@ -1,7 +1,7 @@
 import subprocess
 import numpy as np
 import nibabel as nib
-from . import io_utils
+from . import io_utils, volume_utils
 
 from nilearn import image
 from scipy.spatial import cKDTree
@@ -22,6 +22,13 @@ def upsample_DWI(config):
         template = paths['T1']
 
         subprocess.run(['mrgrid', input, 'regrid', '-voxel', '0.5', '-template', template, output, '-force'], check=True)
+        # Regridding can change the image axes without rotating the anatomy.
+        # Carry the scanner-space gradients into the new FSL image basis.
+        old_axes = volume_utils.fsl_to_scanner_axes(nib.load(input).affine)
+        new_axes = volume_utils.fsl_to_scanner_axes(nib.load(output).affine)
+        vectors = new_axes.T @ old_axes @ np.loadtxt(paths['input_bvecs'])
+        np.savetxt(paths['upsampled_bvecs'], vectors)
+
 
     return
 

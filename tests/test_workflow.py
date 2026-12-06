@@ -1,4 +1,4 @@
-"""Numerical regression test. Requires MRtrix dwi2tensor and tensor2metric on PATH."""
+"""Numerical regression tests of the manuscript workflow."""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +12,7 @@ from hippocampus_dMRI.workflow import run
 from hippocampus_dMRI.gradient import classify_regions, fit_gradient
 
 
-def check_phantom(root):
+def check_phantom(root, affine):
     # Constant diffusion tensor in scanner space. The directional kurtosis at
     # each voxel is independent of direction, so its mean is known exactly.
     shape = (4, 5, 6)
@@ -29,26 +29,30 @@ def check_phantom(root):
     dwi = root / "signal.nii.gz"
     mask = root / "mask.nii.gz"
     surf = root / "plane.surf.gii"
-    nib.save(nib.Nifti1Image(signal, np.eye(4)), dwi)
+    nib.save(nib.Nifti1Image(signal, affine), dwi)
     roi = np.ones(shape, dtype="uint8")
     roi[0, 0, 0] = 0
-    nib.save(nib.Nifti1Image(roi, np.eye(4)), mask)
-    vertices = np.array([[0, 0, 0], [5, 0, 0], [0, 5, 0]], dtype="float32")
+    nib.save(nib.Nifti1Image(roi, affine), mask)
+    vertices = np.array([[0, 0, 0], [5, 0, 5], [0, 5, 0]], dtype="float32")
     triangles = np.array([[0, 1, 2]], dtype="int32")
     nib.save(nib.gifti.GiftiImage(darrays=[
         nib.gifti.GiftiDataArray(vertices, intent="pointset"),
         nib.gifti.GiftiDataArray(triangles, intent="triangle"),
     ]), surf)
     np.savetxt(root / "grad.bval", bvals[None, :])
-    # FSL bvec convention for identity-affine NIfTI.
-    np.savetxt(root / "grad.bvec", (directions * [-1, 1, 1]).T)
+    axes = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)
+    fsl = directions @ axes
+    if np.linalg.det(axes) > 0:
+        fsl[:, 0] *= -1
+    np.savetxt(root / "grad.bvec", fsl.T)
 
     output = run(dwi, root / "grad.bval", root / "grad.bvec", mask, surf, root / "maps")
     def read(name):
         return nib.load(output / (name + ".nii.gz")).get_fdata()
 
     use = roi.astype(bool)
-    normal = tensor[2, 2]
+    plane_normal = np.array([-1, 0, 1]) / np.sqrt(2)
+    normal = plane_normal @ tensor @ plane_normal
     tangent = (np.trace(tensor) - normal) / 2
     np.testing.assert_allclose(read("DKT_MK")[use], known_mk[use], atol=1e-5, rtol=0)
     np.testing.assert_allclose(read("diffusion_normal")[use], normal, atol=1e-8, rtol=0)
@@ -100,7 +104,13 @@ class RegionWorkflowTest(unittest.TestCase):
 
     def test_rotated_tensor_and_partition(self):
         with TemporaryDirectory() as root:
-            check_phantom(Path(root))
+            check_phantom(Path(root), np.eye(4))
+
+    def test_oblique_left_handed_voxel_grid(self):
+        with TemporaryDirectory() as root:
+            affine = np.eye(4)
+            affine[:3, :3] = Rotation.from_euler("yz", [35, 16], degrees=True).as_matrix() @ np.diag([-1., 2., 1.5])
+            check_phantom(Path(root), affine)
 
 
 if __name__ == "__main__":

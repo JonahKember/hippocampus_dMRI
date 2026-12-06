@@ -24,3 +24,12 @@ def get_mask_voxel_indices(mask_path):
 
 def get_mask_voxel_coords(mask_path):
     return get_mask_info(mask_path)[3]
+
+def fsl_to_scanner_axes(affine):
+    """Return the matrix mapping FSL gradient columns to scanner RAS+."""
+    axes = affine[:3, :3] / nib.affines.voxel_sizes(affine)
+    if not np.allclose(axes.T @ axes, np.eye(3), atol=1e-4, rtol=0):
+        raise ValueError("A sheared grid has ambiguous b-vector axes; supply an orthogonal DWI grid.")
+    if np.linalg.det(axes) > 0:
+        axes[:, 0] *= -1
+    return axes

@@ -4,6 +4,7 @@ import nibabel as nib
 from . import io_utils, volume_utils, surface_utils
 
 from scipy.spatial import cKDTree
+from dipy.core.gradients import gradient_table
 from dipy.data import get_sphere
 from dipy.reconst import dki, dki_micro
 
@@ -15,6 +16,41 @@ def fit_diffusion_tensors(config):
 
 
 def fit_tensors(paths):
+    """Jointly estimate the diffusion and kurtosis tensors using DIPY WLS."""
+    ref = nib.load(paths['dwi_upsampled'])
+    roi = nib.load(paths['mask_refined'])
+    if roi.shape != ref.shape[:3] or not np.allclose(roi.affine, ref.affine, rtol=0, atol=1e-4):
+        raise ValueError("DWI and mask must be on the same spatial grid.")
+    weights = np.loadtxt(paths['bvals'])
+    directions = np.loadtxt(paths['bvecs']).T.copy()
+    # FSL b-vectors are relative to the image axes, with x reversed for a
+    # positive determinant. Fit in scanner RAS+ to share the surface's frame.
+    axes = volume_utils.fsl_to_scanner_axes(ref.affine)
+    gtab = gradient_table(weights, bvecs=directions @ axes.T)
+    if not gtab.b0s_mask.any() or np.linalg.matrix_rank(dki.design_matrix(gtab)) < 22:
+        raise ValueError("DKI requires b=0 and a full-rank multishell gradient scheme.")
+    fit = dki.DiffusionKurtosisModel(gtab, fit_method="WLS").fit(
+        ref.get_fdata(dtype=np.float32), mask=roi.get_fdata() > 0)
+
+    def save(key, values):
+        nib.save(nib.Nifti1Image(values.astype('float32'), ref.affine), paths[key])
+
+    # Keep existing intermediate file conventions for downstream callers.
+    tensor = fit.quadratic_form
+    save('DT_tensor', tensor[..., [0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]])
+    save('DT_eigenvals', fit.evals)
+    save('DT_eigenvecs', fit.evecs.swapaxes(-2, -1).reshape(*roi.shape, 9))
+    kurtosis = fit.kt.copy()
+    kurtosis[..., [6, 7]] = kurtosis[..., [7, 6]]
+    save('DKT_tensor', kurtosis)
+    save('DKT_params', fit.model_params)
+    for key, values in [('DT_fa', fit.fa), ('DT_adc', fit.md), ('DT_ad', fit.ad),
+                        ('DT_rd', fit.rd), ('DKT_MK', fit.mk()), ('DKT_AK', fit.ak()),
+                        ('DKT_RK', fit.rk()), ('DKT_KFA', fit.kfa)]:
+        save(key, values)
+
+
+def fit_mrtrix_tensors(paths):
     """Fit both tensors with MRtrix, then convert the fitted arrays for DIPY."""
     subprocess.run(['dwi2tensor', paths['dwi_upsampled'], paths['DT_tensor'],
                     '-dkt', paths['DKT_tensor'], '-fslgrad', paths['bvecs'],

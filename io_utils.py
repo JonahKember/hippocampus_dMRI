@@ -23,6 +23,8 @@ def get_paths(config, hemi):
         'subject':            subject,
         'bvals':              config['bvals'],
         'bvecs':              config['bvecs'],
+        'input_bvecs':        config['bvecs'],
+        'upsampled_bvecs':    f'{output}/dwi/sub-{subject}_hemi-{hemi}_upsampled_dwi.bvec',
         'dwi':                config['dwi'],
 
         'T1_input':           config[f'hipp_crop_T1_{hemi}'],
@@ -95,4 +97,6 @@ def get_paths(config, hemi):
         if not os.path.exists(paths[input]):
             shutil.copyfile(paths[f'{input}_input'], paths[input])
 
+    if os.path.isfile(paths['upsampled_bvecs']):
+        paths['bvecs'] = paths['upsampled_bvecs']
     return paths
